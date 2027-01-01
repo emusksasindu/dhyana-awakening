@@ -1,0 +1,7 @@
+/target
+/dist
+/assets/raw_cc0
+*.blend1
+*.blend2
+.DS_Store
+Thumbs.db
