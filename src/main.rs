@@ -1,10 +1,14 @@
 mod bridge;
+#[cfg(not(target_arch = "wasm32"))]
+mod native_hud;
 mod state;
 
 use std::collections::HashMap;
 use std::time::Duration;
 
 use bevy::asset::AssetMetaCheck;
+#[cfg(not(target_arch = "wasm32"))]
+use bevy::core_pipeline::bloom::Bloom;
 use bevy::core_pipeline::tonemapping::Tonemapping;
 use bevy::gltf::Gltf;
 use bevy::pbr::{DistanceFog, FogFalloff};
@@ -96,25 +100,29 @@ fn main() {
     #[cfg(target_arch = "wasm32")]
     console_error_panic_hook::set_once();
 
-    App::new()
-        .add_plugins(
-            DefaultPlugins
-                .set(AssetPlugin {
-                    meta_check: AssetMetaCheck::Never,
-                    ..default()
-                })
-                .set(WindowPlugin {
-                    primary_window: Some(Window {
-                        title: "DHYĀNA: The Awakening".into(),
-                        canvas: Some("#bevy-canvas".into()),
-                        fit_canvas_to_parent: true,
-                        prevent_default_event_handling: true,
-                        ..default()
-                    }),
+    let mut app = App::new();
+    app.add_plugins(
+        DefaultPlugins
+            .set(AssetPlugin {
+                meta_check: AssetMetaCheck::Never,
+                ..default()
+            })
+            .set(WindowPlugin {
+                primary_window: Some(Window {
+                    title: "DHYĀNA: The Awakening".into(),
+                    canvas: Some("#bevy-canvas".into()),
+                    fit_canvas_to_parent: true,
+                    prevent_default_event_handling: true,
                     ..default()
                 }),
-        )
-        .insert_resource(ClearColor(Color::srgb(0.045, 0.058, 0.105)))
+                ..default()
+            }),
+    );
+
+    #[cfg(not(target_arch = "wasm32"))]
+    app.add_plugins(native_hud::NativeHudPlugin);
+
+    app.insert_resource(ClearColor(Color::srgb(0.045, 0.058, 0.105)))
         .insert_resource(AmbientLight {
             color: Color::srgb(0.68, 0.74, 0.92),
             brightness: 420.0,
@@ -134,6 +142,7 @@ fn main() {
                 read_inputs_and_controls,
                 update_story_and_combat,
                 update_character_animations,
+                update_character_eye_blink,
                 update_xray_and_atmosphere,
                 update_camera_rig,
                 update_lights_and_particles,
@@ -234,7 +243,27 @@ fn setup_scene(
         Visibility::Hidden,
     ));
 
-    // 5. Fast 60 FPS WebGL2 Camera with Atmospheric Twilight Mist (LDR + Msaa::Off eliminates heavy float16 Bloom passes!)
+    // 5. Camera: High-Realism MSAA 4x + HDR + Natural Bloom + ACES on PC GPU; fast LDR on mobile WebGL2
+    #[cfg(not(target_arch = "wasm32"))]
+    commands.spawn((
+        MainCamera,
+        Camera3d::default(),
+        Camera {
+            hdr: true,
+            ..default()
+        },
+        Msaa::Sample4,
+        Bloom::NATURAL,
+        Tonemapping::AcesFitted,
+        DistanceFog {
+            color: Color::srgba(0.055, 0.072, 0.128, 1.0),
+            falloff: FogFalloff::Exponential { density: 0.020 },
+            ..default()
+        },
+        Transform::from_xyz(0.0, 2.0, 3.6).looking_at(Vec3::new(0.0, 1.0, -1.2), Vec3::Y),
+    ));
+
+    #[cfg(target_arch = "wasm32")]
     commands.spawn((
         MainCamera,
         Camera3d::default(),
@@ -248,12 +277,12 @@ fn setup_scene(
         Transform::from_xyz(0.0, 2.0, 3.6).looking_at(Vec3::new(0.0, 1.0, -1.2), Vec3::Y),
     ));
 
-    // 6. Dramatic Golden-Hour Key Light + Cool Moonlight Rim (shadow map off for 60 FPS mobile WebGL2)
+    // 6. Dramatic Golden-Hour Key Light (crisp real-time shadows on PC GPU!) + Cool Moonlight Rim
     commands.spawn((
         DirectionalLight {
             color: Color::srgb(1.0, 0.86, 0.66),
             illuminance: 13500.0,
-            shadows_enabled: false,
+            shadows_enabled: cfg!(not(target_arch = "wasm32")),
             ..default()
         },
         Transform::from_xyz(12.0, 18.0, 10.0).looking_at(Vec3::ZERO, Vec3::Y),
@@ -442,6 +471,15 @@ fn read_inputs_and_controls(
     // Start / Restart / Skip triggers
     if director.phase == StoryPhase::TitleScreen && (ext.start_game || keys.just_pressed(KeyCode::Space) || keys.just_pressed(KeyCode::Enter)) {
         director.transition(StoryPhase::IntroMeditation);
+    }
+
+    if keys.just_pressed(KeyCode::Tab) {
+        ext.skip_intro = true;
+    }
+    if keys.just_pressed(KeyCode::KeyR)
+        || (director.phase == StoryPhase::KnockoutOutro && keys.just_pressed(KeyCode::Enter))
+    {
+        ext.restart_game = true;
     }
 
     if ext.skip_intro
@@ -1019,6 +1057,98 @@ fn update_character_animations(
                 active.set_speed(speed * director.time_scale.max(0.22));
             }
         }
+    }
+}
+
+fn compute_natural_blink_weight(t: f32) -> f32 {
+    if !t.is_finite() || t < 0.0 {
+        return 0.0;
+    }
+    // Organic human blink cycle (~3.4s period: 70ms close, 30ms hold, 110ms open, with an occasional double-blink every 3rd cycle)
+    let cycle_idx = (t / 3.4).floor() as u32;
+    let phase = t.rem_euclid(3.4);
+    let single_pulse = |local_t: f32| -> f32 {
+        if local_t < 0.0 {
+            0.0
+        } else if local_t < 0.07 {
+            let u = local_t / 0.07;
+            u * u * (3.0 - 2.0 * u)
+        } else if local_t < 0.10 {
+            1.0
+        } else if local_t < 0.21 {
+            let u = 1.0 - (local_t - 0.10) / 0.11;
+            u * u * (3.0 - 2.0 * u)
+        } else {
+            0.0
+        }
+    };
+    let primary = single_pulse(phase);
+    if cycle_idx % 3 == 0 {
+        primary.max(single_pulse(phase - 0.28))
+    } else {
+        primary
+    }
+}
+
+fn update_character_eye_blink(
+    time: Res<Time>,
+    director: Res<GameDirector>,
+    mut morphs: Query<&mut MorphWeights>,
+) {
+    // Keep eyes softly closed (0.88) during deep meditation before Kundalini awakens; blink naturally otherwise!
+    let target_w = match director.phase {
+        StoryPhase::TitleScreen | StoryPhase::IntroMeditation => 0.88,
+        StoryPhase::KundaliniVision if director.phase_timer < 1.8 => 0.88,
+        _ => compute_natural_blink_weight(time.elapsed_secs()),
+    };
+    for mut mw in &mut morphs {
+        let weights = mw.weights_mut();
+        if let Some(w0) = weights.first_mut() {
+            *w0 = target_w;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn natural_blink_weight_covers_close_hold_open_rest_and_double_blink() {
+        // Invalid / negative boundary guards
+        assert_eq!(compute_natural_blink_weight(-1.0), 0.0);
+        assert_eq!(compute_natural_blink_weight(f32::NAN), 0.0);
+
+        // Start of cycle 0: eyes open
+        assert!(compute_natural_blink_weight(0.0).abs() < 1e-5);
+
+        // Mid-closing ramp (35ms into 70ms close -> smoothstep 0.5)
+        let mid_close = compute_natural_blink_weight(0.035);
+        assert!((mid_close - 0.5).abs() < 1e-4, "expected ~0.5, got {mid_close}");
+
+        // Hold plateau (70ms..100ms)
+        assert_eq!(compute_natural_blink_weight(0.07), 1.0);
+        assert_eq!(compute_natural_blink_weight(0.085), 1.0);
+
+        // Mid-opening ramp (55ms into 110ms open -> smoothstep 0.5)
+        let mid_open = compute_natural_blink_weight(0.155);
+        assert!((mid_open - 0.5).abs() < 1e-4, "expected ~0.5, got {mid_open}");
+
+        // Post-primary pulse gap before double-blink at 0.28s
+        assert_eq!(compute_natural_blink_weight(0.24), 0.0);
+
+        // Cycle 0 (0 % 3 == 0) double-blink hold plateau (0.28 + 0.085 = 0.365s)
+        assert_eq!(compute_natural_blink_weight(0.365), 1.0);
+
+        // Rest period during cycle 0
+        assert_eq!(compute_natural_blink_weight(1.5), 0.0);
+
+        // Cycle 1 (1 % 3 != 0): primary blink fires, second pulse does NOT fire
+        assert_eq!(compute_natural_blink_weight(3.4 + 0.085), 1.0);
+        assert_eq!(compute_natural_blink_weight(3.4 + 0.365), 0.0);
+
+        // Cycle 3 (3 % 3 == 0): double-blink fires again
+        assert_eq!(compute_natural_blink_weight(3.4 * 3.0 + 0.365), 1.0);
     }
 }
 

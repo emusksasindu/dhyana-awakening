@@ -1,6 +1,13 @@
 /target
+**/target/
 /dist
 /assets/raw_cc0
+/assets/models/_backup_orig/
+/assets/models/hero_legacy_backup.glb
+/assets/models/hero_preview.glb
+/assets/models/*.blend
+**/__pycache__/
+*.pyc
 *.blend1
 *.blend2
 .DS_Store
